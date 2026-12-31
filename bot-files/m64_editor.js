@@ -329,6 +329,14 @@ const DEFAULT_TIME_LIMIT = 5 * 60 * 30 // 5 minutes
 var previous_time_limit = DEFAULT_TIME_LIMIT + 1
 var MupenQueue = []
 
+// removes a request from the front of the queue and starts the next one
+// does nothing if it was already removed (ex. by forceskip)
+function finishRequest(bot, request) {
+    if (MupenQueue[0] !== request) return
+    MupenQueue.shift()
+    NextProcess(bot)
+}
+
 function NextProcess(bot, retry = true) {
     //console.log(JSON.stringify(MupenQueue))
     if (MupenQueue.length == 0 || MupenQueue[0].process != null) {
@@ -336,14 +344,19 @@ function NextProcess(bot, retry = true) {
     }
     var request = MupenQueue[0]
     while (request.skip) {
-        if (MupenQueue.length == 0) return
         MupenQueue.shift()
+        if (MupenQueue.length == 0) return
         request = MupenQueue[0]
     }
 
     const processing_start_time = process.hrtime.bigint()
 
     let preprocessTAS = () => {
+        if (request.skip) {
+            finishRequest(bot, request)
+            return
+        }
+
         // auto detect game
         let tasfile = request.local
             ? request.m64_url
@@ -361,7 +374,11 @@ function NextProcess(bot, retry = true) {
                 // a future fix is to access the message containing an m64 url and get an updated url to that attachment
                 // this needs to be fixed in the command methods that call QueueAdd
                 if (retry) {
-                    setTimeout(() => NextProcess(bot, false), 5000) // try again in 5s (just to be safe)
+                    setTimeout(() => {
+                        // try again in 5s (just to be safe)
+                        if (request.skip) finishRequest(bot, request)
+                        else NextProcess(bot, false)
+                    }, 5000)
                     return
                 } else if (request.channel_id == null) {
                     console.log(
@@ -416,18 +433,27 @@ function NextProcess(bot, retry = true) {
         }
 
         let runMupen = async () => {
-            if (MupenQueue.length == 0) {
-                //console.log("runMupen ignored (queue empty)")
+            if (request.skip) {
+                finishRequest(bot, request)
                 return
             }
             await request.startup(m64)
+            if (request.skip) {
+                // skipped during startup, the callback still needs to clean up
+                await request.callback(true, false, processing_start_time, m64, true)
+                finishRequest(bot, request)
+                return
+            }
             const GAME = ` -g "${GAME_PATH}${KNOWN_CRC[crc]}.z64" `
             const CMD = `"${MUPEN_PATH}"${GAME}${request.cmdflags}`
             //console.log(CMD)
             let Mupen = cp.exec(CMD)
-            MupenQueue[0].process = Mupen
+            request.process = Mupen
             Mupen.on('close', async (code, signal) => {
-                if (fs.existsSync('TLE.txt')) {
+                if (request.skip) {
+                    // report as TLE so that a skipped submission isn't DQed
+                    await request.callback(true, false, processing_start_time, m64, true)
+                } else if (fs.existsSync('TLE.txt')) {
                     // currently do nothing on time limit exceeded...
                     fs.unlinkSync('TLE.txt')
                     await request.callback(
@@ -446,8 +472,7 @@ function NextProcess(bot, retry = true) {
                 }
                 //if (code) console.log(`${code}: ${signal}`)
 
-                MupenQueue.shift()
-                NextProcess(bot)
+                finishRequest(bot, request)
             })
         }
 
@@ -490,7 +515,8 @@ function NextProcess(bot, retry = true) {
 // if you want to run mupen with the -m64 argument that must be explicitly passed here
 // startup is called after the download is complete but before mupen is run and is passed the m64
 // callback is called once the mupen process closes, it is passed whether the time limit was exceeded or not (bool)
-//    callback(TLE?: bool, CANT_RUN?: bool, START_TIME: bigint, M64: Buffer<ArrayBufferLike>)
+//    callback(TLE?: bool, CANT_RUN?: bool, START_TIME: bigint, M64: Buffer<ArrayBufferLike>, SKIPPED?: bool)
+//    SKIPPED is true if the request was force skipped (TLE is also true)
 // all processes are run with -lua ./timelimit.lua;
 // channel_id is used to send a message if no game matches the tas being loaded
 // user_id will be pinged if no game matches the tas being loaded (and a valid channel_id is provided)
@@ -715,7 +741,9 @@ function getGhostInfoText(ghost_urls, ghost_colours) {
 }
 
 function CRCfromM64(m64) {
-    return Buffer.copyBytesFrom(m64.subarray(0xe4, 0xe4 + 4)).readUInt32BE(0)
+    // empty/truncated download returns '' so callers can retry instead of crashing
+    if (m64.length < 0xe4 + 4) return ''
+    return m64.readUInt32BE(0xe4)
 }
 
 function GameName(m64) {
@@ -814,7 +842,7 @@ function EncodeTAS(
     } else if (ghost_urls.length) {
         mupen_args.push([
             'lua',
-            LUA_TIMEOUT_PATH,
+            ...LUA_TIMEOUT_PATH,
             CWD + '\\TimingLua\\PlayGhosts.lua'
         ])
     } else { // always enforce timeout ?
@@ -932,9 +960,14 @@ function EncodeTAS(
 
             update_msg() // call asynchronously
         },
-        async (tle, cant_run, start_time, m64) => {
+        async (tle, cant_run, start_time, m64, skipped) => {
             // callback
             let start_msg = progress_msg
+            if (skipped) {
+                progress_msg = null
+                start_msg?.delete().catch(() => {})
+                return
+            }
             if (cant_run) {
                 bot.createMessage(
                     channel.id,
@@ -1589,14 +1622,26 @@ module.exports = {
 
                         return 'You do not have an encode request in queue.'
                     case 'FORCESKIP':
+                        if (MupenQueue.length == 0) {
+                            return 'Queue is empty'
+                        }
                         if (
                             users.hasCmdAccess(msg) ||
                             msg.author.id === MupenQueue[0].user
                         ) {
-                            const encode = MupenQueue.shift()
-                            encode.process = 0 // ghost process is never killed. EncodingQueue[0].process.kill() // TODO: FIX THIS ?
-                            NextProcess(bot)
-                            return `Encode skipped: \`\`\`${JSON.stringify(encode)}\`\`\``
+                            const encode = MupenQueue[0]
+                            const mupen = encode.process
+                            encode.skip = true
+                            if (mupen && mupen.exitCode === null) {
+                                // kill the whole tree since exec runs Mupen inside of a shell
+                                // the queue advances once the process closes
+                                cp.exec(`taskkill /pid ${mupen.pid} /T /F`, (err) => {
+                                    if (err) console.log(`Failed to kill Mupen: ${err}`)
+                                })
+                            } else {
+                                finishRequest(bot, encode)
+                            }
+                            return `Encode skipped: \`\`\`${JSON.stringify({ ...encode, process: undefined })}\`\`\``
                         }
                         break
                     case 'QUEUE': {
