@@ -26,6 +26,8 @@ var MUPEN_USES_FFMPEG = false
 var EncodingQueue = [] // {st url, m64 url, filename, discord channel id, user id}
 
 const SM64_USA_CRC = "1666853887"
+const SM64_JP_CRC = "1319779598"
+const GHOST_CRCS = [SM64_USA_CRC, SM64_JP_CRC] // versions that ghosts can be played back on
 
 // Note: the lua script needs to have a built in failsafe. Sample code:
 /*
@@ -329,12 +331,27 @@ const DEFAULT_TIME_LIMIT = 5 * 60 * 30 // 5 minutes
 var previous_time_limit = DEFAULT_TIME_LIMIT + 1
 var MupenQueue = []
 
+// removes the request at the front of the queue, whether or not it was run
+function shiftQueue() {
+    const request = MupenQueue.shift()
+    if (request.cleanup) request.cleanup()
+}
+
 // removes a request from the front of the queue and starts the next one
 // does nothing if it was already removed (ex. by forceskip)
 function finishRequest(bot, request) {
     if (MupenQueue[0] !== request) return
-    MupenQueue.shift()
+    shiftQueue()
     NextProcess(bot)
+}
+
+// marks a request and everything else in its group to be skipped
+function skipRequest(request) {
+    request.skip = true
+    if (request.group === null) return
+    for (const r of MupenQueue) {
+        if (r.group === request.group && r.process === null) r.skip = true
+    }
 }
 
 function NextProcess(bot, retry = true) {
@@ -344,7 +361,7 @@ function NextProcess(bot, retry = true) {
     }
     var request = MupenQueue[0]
     while (request.skip) {
-        MupenQueue.shift()
+        shiftQueue()
         if (MupenQueue.length == 0) return
         request = MupenQueue[0]
     }
@@ -402,18 +419,7 @@ function NextProcess(bot, retry = true) {
                     `<@${request.user_id}> The movie you provided belongs to the unsupported ROM \`${romName}\` (\`${formattedCRC}\`).\nFor a list of similar supported ROMs, try \`$ListCRC ${romName}\`.`
                 )
             }
-            MupenQueue.shift() // this request cannot be run
-            NextProcess(bot)
-            return
-        } else if (
-            crc != SM64_USA_CRC &&
-            request.cmdflags.indexOf('PlayGhosts.lua') > -1
-        ) {
-            bot.createMessage(
-                request.channel_id,
-                `<@${request.user_id}> Your encode was skipped: ghosts are only supported on the \`Super Mario 64 (USA)\` ROM.`
-            )
-            MupenQueue.shift()
+            shiftQueue() // this request cannot be run
             NextProcess(bot)
             return
         }
@@ -437,7 +443,7 @@ function NextProcess(bot, retry = true) {
                 finishRequest(bot, request)
                 return
             }
-            await request.startup(m64)
+            await request.startup(m64, request)
             if (request.skip) {
                 // skipped during startup, the callback still needs to clean up
                 await request.callback(true, false, processing_start_time, m64, true)
@@ -510,35 +516,9 @@ function NextProcess(bot, retry = true) {
     downloadAndRun(undefined, preprocessTAS, request.m64_url, 'tas.m64')
 }
 
-// adds a mupen request to the queue. Returns the 0-indexed position of the request
-// the m64/st are saved as tas.m64/st
-// if you want to run mupen with the -m64 argument that must be explicitly passed here
-// startup is called after the download is complete but before mupen is run and is passed the m64
-// callback is called once the mupen process closes, it is passed whether the time limit was exceeded or not (bool)
-//    callback(TLE?: bool, CANT_RUN?: bool, START_TIME: bigint, M64: Buffer<ArrayBufferLike>, SKIPPED?: bool)
-//    SKIPPED is true if the request was force skipped (TLE is also true)
-// all processes are run with -lua ./timelimit.lua;
-// channel_id is used to send a message if no game matches the tas being loaded
-// user_id will be pinged if no game matches the tas being loaded (and a valid channel_id is provided)
-// local_files = true means that m64_url is a filepath to an existing local tas file which will be run with -m64
-// Ex. QueueAdd(bot, "...m64", "...st", ["-avi", "encode.avi", "-lua", "C:\\file.lua"], ()=>{}, ()=>{}, 0, 0, false)
-function QueueAdd(
-    bot,
-    m64_url,
-    st_url,
-    cmdline_args,
-    startup,
-    callback,
-    channel_id = null,
-    user_id = null,
-    time_limit = DEFAULT_TIME_LIMIT,
-    local_files = false
-) {
-    //console.log(`Adding ${m64_url}\n${st_url}\n${cmdline_args}\n${channel_id} ${user_id}\n${time_limit}`)
-    var cmd = ''
-    if (local_files && cmdline_args.indexOf('-m64') < 0) {
-        cmdline_args = ['-m64', m64_url, ...cmdline_args]
-    }
+// converts an array of arguments for Mupen into a string
+function buildCmdFlags(cmdline_args) {
+    let cmd = ''
     for (let i = 0; i < cmdline_args.length; ++i) {
         // Lua scripts are included in an array formatted as follows:
         // [ "lua", "script1.lua", "script2.lua" ]
@@ -556,6 +536,43 @@ function QueueAdd(
             cmd += ` "${cmdline_args[i]}" `
         }
     }
+    return cmd
+}
+
+// adds a mupen request to the queue. Returns the 0-indexed position of the request
+// the m64/st are saved as tas.m64/st
+// if you want to run mupen with the -m64 argument that must be explicitly passed here
+// startup is called after the download is complete but before mupen is run and is passed the m64 and the request
+//    it can set request.skip to not run mupen, or change request.cmdflags
+// callback is called once the mupen process closes, it is passed whether the time limit was exceeded or not (bool)
+//    callback(TLE?: bool, CANT_RUN?: bool, START_TIME: bigint, M64: Buffer<ArrayBufferLike>, SKIPPED?: bool)
+//    SKIPPED is true if the request was force skipped (TLE is also true)
+// all processes are run with -lua ./timelimit.lua;
+// channel_id is used to send a message if no game matches the tas being loaded
+// user_id will be pinged if no game matches the tas being loaded (and a valid channel_id is provided)
+// local_files = true means that m64_url is a filepath to an existing local tas file which will be run with -m64
+// group = requests with the same (non-null) group are cancelled/skipped together
+// cleanup is called when the request leaves the queue, even if it was skipped before running
+// Ex. QueueAdd(bot, "...m64", "...st", ["-avi", "encode.avi", "-lua", "C:\\file.lua"], ()=>{}, ()=>{}, 0, 0, false)
+function QueueAdd(
+    bot,
+    m64_url,
+    st_url,
+    cmdline_args,
+    startup,
+    callback,
+    channel_id = null,
+    user_id = null,
+    time_limit = DEFAULT_TIME_LIMIT,
+    local_files = false,
+    group = null,
+    cleanup = null
+) {
+    //console.log(`Adding ${m64_url}\n${st_url}\n${cmdline_args}\n${channel_id} ${user_id}\n${time_limit}`)
+    if (local_files && cmdline_args.indexOf('-m64') < 0) {
+        cmdline_args = ['-m64', m64_url, ...cmdline_args]
+    }
+    const cmd = buildCmdFlags(cmdline_args)
 
     //console.log(`cmd: "${cmd}"`)
     MupenQueue.push({
@@ -569,6 +586,8 @@ function QueueAdd(
         time_limit: time_limit,
         skip: false,
         local: local_files,
+        group: group,
+        cleanup: cleanup,
         process: null,
     })
     //console.log(MupenQueue)
@@ -606,6 +625,56 @@ function getDiscordFilename(discord_url) {
     name = name[name.length - 1] // "filename.extension?ex=code"
     name = name.substring(0, name.lastIndexOf('?')) || name // "filename.extension"
     return name.substring(0, name.lastIndexOf('.')) || name // "filename"
+}
+
+// "discordapp.com/serverid/channelid/messageid/filename.extension?ex=code" => filename.extension
+function getUrlFilename(url) {
+    return url.split('?')[0].split('/').pop()
+}
+
+// finds the savestate for a movie the same way Mupen does: everything between the first
+// and last period is ignored (a.12.3.m64 => a.st). Returns '' if there's no match
+function findSavestate(m64_url, st_urls) {
+    const name = getUrlFilename(m64_url).toLowerCase().split('.')[0]
+    return st_urls.find((url) =>
+        [`${name}.st`, `${name}.savestate`].includes(getUrlFilename(url).toLowerCase())
+    ) ?? ''
+}
+
+/**
+ * Pairs movies with savestates. The first movie returned is the one to encode.
+ * A lone savestate is shared by every movie, and the movie matching its name goes first.
+ * @param {string[]} m64_urls
+ * @param {string[]} st_urls
+ * @returns {{movies: {m64_url: string, st_url: string}[], ignored: string[]}}
+ */
+function matchMovies(m64_urls, st_urls) {
+    if (st_urls.length === 0) {
+        // the first movie can play from power on, but ghosts need a savestate
+        return {
+            movies: [{ m64_url: m64_urls[0], st_url: '' }],
+            ignored: m64_urls.slice(1),
+        }
+    }
+
+    if (st_urls.length === 1) {
+        const main = Math.max(m64_urls.findIndex((url) => findSavestate(url, st_urls)), 0)
+        const ordered = [m64_urls[main], ...m64_urls.filter((_, i) => i !== main)]
+        return {
+            movies: ordered.map((m64_url) => ({ m64_url, st_url: st_urls[0] })),
+            ignored: [],
+        }
+    }
+
+    const movies = []
+    const ignored = []
+    for (const m64_url of m64_urls) {
+        let st_url = findSavestate(m64_url, st_urls)
+        if (!st_url && m64_urls.length === 1) st_url = st_urls[0]
+        if (st_url) movies.push({ m64_url, st_url })
+        else ignored.push(m64_url)
+    }
+    return { movies, ignored }
 }
 
 /*function parseOffset(arg) {
@@ -754,6 +823,85 @@ function GameName(m64) {
     return '?'
 }
 
+const MAX_GHOSTS = 4
+
+// combines ignored files into one warning. Returns an empty array if there's nothing to warn about
+function ignoredWarning(urls, reason) {
+    if (urls.length === 0) return []
+    const names = urls.map((url) => `\`${getUrlFilename(url)}\``).join(', ')
+    return [`${names} ${urls.length === 1 ? 'was' : 'were'} ignored because ${reason}.`]
+}
+
+// returns an empty buffer if it fails
+async function downloadBuffer(url) {
+    try {
+        const res = await fetch(url)
+        return res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0)
+    } catch (err) {
+        console.log(`Failed to download ${url}: ${err}`)
+        return Buffer.alloc(0)
+    }
+}
+
+// approximate speeds that Mupen runs at, in input frames per second
+const ENCODE_FPS = 45
+const RECORD_GHOST_FPS = 300
+
+// estimates how many seconds Mupen will take to run an m64
+function estimateRunTime(m64, fps) {
+    // if version number at 0x004 is 1 or 2, then the input data starts at byte 0x200 instead of 0x400
+    // Just assume it starts at 0x200 for a worse estimate
+    // each input frame is made up of 4 bytes
+    const frame_count = Math.max(Math.round((m64.length - 0x200) / 4), 0)
+    const startup_time = 5 // for Mupen to open and close
+    return frame_count / fps + startup_time
+}
+
+/**
+ * Queues a movie to have its ghost recorded.
+ * Sets ghost.ready if it succeeds, or ghost.unsupported if ghosts don't work on its ROM.
+ * @param {Eris.Client} bot
+ * @param {{url: string, st_url: string, path: string, ready: boolean}} ghost
+ * @param {string} user_id
+ * @param {string} group
+ * @param {(m64: Buffer) => Promise<void>} on_start called before Mupen is run
+ */
+function RecordGhost(bot, ghost, user_id, group, on_start) {
+    const LUAPATH = process.cwd() + '\\TimingLua\\'
+    QueueAdd(
+        bot,
+        ghost.url,
+        ghost.st_url,
+        [
+            '-m64',
+            `${process.cwd() + save.getSavePath().substring(1)}/tas.m64`,
+            '--close-on-movie-end',
+            ['lua', ...LUA_TIMEOUT_PATH, LUAPATH + 'RecordGhost.lua'],
+        ],
+        async (m64, request) => {
+            if (!GHOST_CRCS.includes(CRCfromM64(m64).toString())) {
+                ghost.unsupported = true
+                request.skip = true
+                return
+            }
+            for (const file of [LUAPATH + 'tmp.ghost', LUAPATH + 'error.txt', ghost.path]) {
+                if (fs.existsSync(file)) fs.unlinkSync(file)
+            }
+            await on_start(m64)
+        },
+        (tle, cant_run) => {
+            if (tle || cant_run || !fs.existsSync(LUAPATH + 'tmp.ghost')) return
+            fs.renameSync(LUAPATH + 'tmp.ghost', ghost.path)
+            ghost.ready = true
+        },
+        null, // no channel, the encode's warnings cover any errors
+        user_id,
+        2 * 60 * 30 + 30 * 30, // 2.5 min
+        false,
+        group
+    )
+}
+
 /**
  * Request a TAS to be encoded. Sends a message that's edited with progress.
  * @param {Eris.Client} bot 
@@ -767,6 +915,8 @@ function GameName(m64) {
  * @param {number | ""} ghost_sync_animation the animation index that ghosts will sync up on
  * @param {boolean} use_lua 
  * @param {*} ffmpeg_args post processing re-encode arguments
+ * @param {{m64_url: string, st_url: string}[]} ghost_movies movies to record and play back as ghosts
+ * @param {string[]} warnings shown in the final message's warning section
  * @returns {number} the position in the Mupen queue
  */
 function EncodeTAS(
@@ -787,9 +937,30 @@ function EncodeTAS(
         crf: '',
         arate: '128',
         clamp: false,
-    }
+    },
+    ghost_movies = [],
+    warnings = []
 ) {
-    ghost_urls = ghost_urls.slice(0, 4) // max limit just to be safe
+    const max_movies = Math.max(MAX_GHOSTS - ghost_urls.length, 0)
+    const over_limit = [
+        ...ghost_urls.slice(MAX_GHOSTS),
+        ...ghost_movies.slice(max_movies).map((movie) => movie.m64_url),
+    ]
+    ghost_urls = ghost_urls.slice(0, MAX_GHOSTS)
+
+    let ghosts = [
+        ...ghost_urls.map((url, i) => ({
+            url: url,
+            path: `${save.getFullSavePath()}/${i}.ghost`,
+            ready: true,
+        })),
+        ...ghost_movies.slice(0, max_movies).map((movie, i) => ({
+            url: movie.m64_url,
+            st_url: movie.st_url,
+            path: `${save.getFullSavePath()}/recorded${i}.ghost`,
+            ready: false, // set once it's recorded
+        })),
+    ]
 
     const DEFAULTS = [ // CVD inspired
         '#005AC8',
@@ -804,9 +975,11 @@ function EncodeTAS(
     ]
     
     const N = ghost_colours.length
-    for (let i = 0; i < ghost_urls.length - N; i++) {
+    for (let i = 0; i < ghosts.length - N; i++) {
         ghost_colours.push(rgbcolor(DEFAULTS[i % DEFAULTS.length]))                      
     }
+    ghosts.forEach((ghost, i) => { ghost.colour = ghost_colours[i] })
+    const ghost_paths = ghosts.map((ghost) => ghost.path)
     
     const filename = getDiscordFilename(m64_url)
     const out_filename = MUPEN_USES_FFMPEG ? 'encode.mp4' : 'encode.avi'
@@ -821,45 +994,125 @@ function EncodeTAS(
         inline: true
     }
 
-    let mupen_args = [
-        '-m64',
-        `${CWD + save.getSavePath().substring(1)}/tas.m64`,
-        '-avi',
-        out_filename,
-    ]
+    const getMupenArgs = () => {
+        const mupen_args = [
+            '-m64',
+            `${CWD + save.getSavePath().substring(1)}/tas.m64`,
+            '-avi',
+            out_filename,
+        ]
 
-    // lua args for the input visualizer, ghost playback, and the timelimit
-    if (use_lua) {
-        if (ghost_urls.length) {
-            mupen_args.push([
-                'lua',
-                ...LUA_SCRIPTS,
-                CWD + '\\TimingLua\\PlayGhosts.lua',
-            ])
-        } else {
-            mupen_args.push(['lua', ...LUA_SCRIPTS])
-        }
-    } else if (ghost_urls.length) {
-        mupen_args.push([
-            'lua',
-            ...LUA_TIMEOUT_PATH,
-            CWD + '\\TimingLua\\PlayGhosts.lua'
-        ])
-    } else { // always enforce timeout ?
-        //mupen_args.push(['lua', LUA_TIMEOUT_PATH])
+        // lua args for the input visualizer, ghost playback, and the timelimit
+        // nolua only has a timelimit when there are ghosts
+        const scripts = use_lua ? [...LUA_SCRIPTS] : ghosts.length ? [...LUA_TIMEOUT_PATH] : []
+        if (ghosts.length) scripts.push(CWD + '\\TimingLua\\PlayGhosts.lua')
+        if (use_lua || scripts.length) mupen_args.push(['lua', ...scripts])
+        return mupen_args
     }
-    //console.log(mupen_args)
 
     // variables that must be captured in both startup and cleanup code
-    let ghost_paths = []
     let progress_msg = null
+    let finished = false
+    const recordings = ghosts.filter((ghost) => !ghost.ready)
+
+    // the progress message covers every recording and then the encode, each taking up a
+    // portion of the bar based on its estimated time
+    let run_times = null
+    let current_run = -1
+    let last_percent = 0
+    const fields = [FILE_FIELD]
+
+    const startProgress = async (run, title, m64) => {
+        if (run_times === null) {
+            const urls = [...recordings.map((ghost) => ghost.url), m64_url]
+            const m64s = await Promise.all(
+                urls.map((url, i) => (i === run ? m64 : downloadBuffer(url)))
+            )
+            run_times = m64s.map((buffer, i) => {
+                if (i === recordings.length) return estimateRunTime(buffer, ENCODE_FPS)
+                const supported = GHOST_CRCS.includes(CRCfromM64(buffer).toString())
+                return supported ? estimateRunTime(buffer, RECORD_GHOST_FPS) : 0
+            })
+            fields.push({
+                name: "Game",
+                value: GameName(m64s[m64s.length - 1]),
+                inline: true
+            })
+        }
+        current_run = run
+
+        const sum = (times) => times.reduce((a, b) => a + b, 0)
+        const total = sum(run_times)
+        const start_percent = (100 * sum(run_times.slice(0, run))) / total
+        const end_percent = Math.min((100 * sum(run_times.slice(0, run + 1))) / total, 99.99)
+        last_percent = Math.max(last_percent, start_percent)
+
+        const getEmbed = () => {
+            const n = Math.min(Math.floor(last_percent / 10), 10)
+            const progress = '```[' + '='.repeat(n) + ' '.repeat(10 - n) + ']```'
+            return {
+                embed: {
+                    title: `${title}... ${progress} ${last_percent.toFixed(2)}%`,
+                    footer: {
+                        text: `Requested by ${author.username}`,
+                        icon_url: author.avatarURL
+                    },
+                    fields: fields,
+                    color: 0xFF0000,
+                }
+            }
+        }
+
+        if (progress_msg) {
+            await progress_msg.edit(getEmbed()).catch(() => {})
+        } else {
+            progress_msg = await bot.createMessage(channel.id, getEmbed()).catch(() => null)
+            if (finished) { // skipped while the message was being sent
+                progress_msg?.delete().catch(() => {})
+                progress_msg = null
+            }
+        }
+
+        const updateProgress = async () => {
+            const ms_between_edits = 3000
+            const start_time = Date.now()
+            while (last_percent < end_percent) {
+                await new Promise((r) => setTimeout(r, ms_between_edits))
+                if (progress_msg == null || current_run !== run) return
+                const elapsed = (Date.now() - start_time) / 1000 / run_times[run]
+                const jitter = Math.random() * 10 - 5 // random value in [-5.00, 5.00]
+                const percent = start_percent + (end_percent - start_percent) * elapsed + jitter
+                last_percent = Math.min(Math.max(percent, last_percent + 0.01), end_percent)
+                await progress_msg.edit(getEmbed()).catch(() => {})
+            }
+        }
+
+        updateProgress() // call asynchronously
+    }
+
+    const cleanup = () => {
+        finished = true
+        progress_msg?.delete().catch(() => {})
+        progress_msg = null
+        for (const ghost_path of ghost_paths) {
+            if (fs.existsSync(ghost_path)) fs.unlinkSync(ghost_path)
+        }
+    }
+
+    // record the ghosts right before the encode
+    const group = recordings.length ? `${author.id}-${Date.now()}` : null
+    recordings.forEach((ghost, i) => {
+        RecordGhost(bot, ghost, author.id, group, (m64) =>
+            startProgress(i, `Recording ghost ${i + 1}`, m64)
+        )
+    })
 
     return QueueAdd(
         bot,
         m64_url,
         st_url,
-        mupen_args,
-        async (m64) => {
+        getMupenArgs(),
+        async (m64, request) => {
             // startup
             var err = null
             if (fs.existsSync('./encode.avi')) {
@@ -868,17 +1121,30 @@ function EncodeTAS(
             if (fs.existsSync('./encode.mp4')) {
                 fs.unlinkSync('./encode.mp4')
             }
-            if (ghost_urls.length) {
+            if (ghosts.length) {
+                const supported = GHOST_CRCS.includes(CRCfromM64(m64).toString())
+                const getUrls = (list) => list.map((ghost) => ghost.url)
+                const unsupported = supported
+                    ? getUrls(ghosts.filter((ghost) => ghost.unsupported))
+                    : [...getUrls(ghosts), ...over_limit]
+                const failed = ghosts.filter((ghost) => !ghost.ready && !ghost.unsupported)
+                warnings.push(
+                    ...ignoredWarning(unsupported, 'ghosts are only supported on the USA and JP ROMs'),
+                    ...ignoredWarning(supported ? over_limit : [], `there can be at most ${MAX_GHOSTS} ghosts`),
+                    ...ignoredWarning(supported ? getUrls(failed) : [], 'no ghost data could be generated')
+                )
+                ghosts = supported ? ghosts.filter((ghost) => ghost.ready) : []
+                if (ghosts.length === 0) request.cmdflags = buildCmdFlags(getMupenArgs())
+            }
+            if (ghosts.length) {
                 if (fs.existsSync('./TimingLua/ghostlist.txt')) {
                     fs.unlinkSync('./TimingLua/ghostlist.txt')
                 }
-                ghost_paths = []
-                for (let i = 0; i < ghost_urls.length; i++) {
-                    let ghostpath = `${save.getFullSavePath()}/${i}.ghost`
-                    if (fs.existsSync(ghostpath)) {
-                        fs.unlinkSync(ghostpath)
+                const uploaded = ghosts.filter((ghost) => !ghost.st_url)
+                for (const ghost of uploaded) {
+                    if (fs.existsSync(ghost.path)) {
+                        fs.unlinkSync(ghost.path)
                     }
-                    ghost_paths.push(ghostpath)
                 }
                 fs.writeFileSync(
                     './TimingLua/ghostlist.txt',
@@ -886,79 +1152,21 @@ function EncodeTAS(
                         // data read by PlayGhosts.lua
                         transparent_ghosts.toString(),
                         ghost_sync_animation,
-                        ghost_colours
-                            .map((c) =>
+                        ghosts
+                            .map(({ colour: c }) =>
                                 c.ok ? c.r + ' ' + c.g + ' ' + c.b : ''
                             )
                             .join(' '),
-                        ...ghost_paths,
+                        ...ghosts.map((ghost) => ghost.path),
                     ].join('\n')
                 )
-                await save.downloadAllFromUrl(ghost_urls, ghost_paths)
-            }
-            
-            const fields = [
-                FILE_FIELD,
-                { 
-                    name: "Game",
-                    value: GameName(m64),
-                    inline: true
-                }
-            ]
-            progress_msg = await bot.createMessage(channel.id, {
-                embed: {
-                    title: "Encoding... ```[          ]``` 0%",
-                    footer: {
-                        text: `Requested by ${author.username}`,
-                        icon_url: author.avatarURL
-                    },
-                    fields: fields,
-                    color: 0xFF0000,
-                }
-            }).catch(
-                () => {}
-            )
-
-            // if version number at 0x004 is 1 or 2, then the input data starts at byte 0x200 instead of 0x400
-            // Just assume it starts at 0x200 for a worse estimate
-            // each input frame is made up of 4 bytes
-            let frame_count = Math.round((m64.length - 0x200) / 4)
-            const fps = 60 // approximation (under estimate to over deliver on average)
-            const ms_between_edits = 3000
-            let max_steps = Math.floor(frame_count / fps / (ms_between_edits / 1000))
-            const increment = Math.floor(100 / max_steps)
-
-            let update_msg = async function() {
-                const sleep = ms => new Promise(r => setTimeout(r, ms))
-                let last_percent = 0
-                for (let i = 1; i <= max_steps; i++) {
-                    await sleep(ms_between_edits)
-                    let jitter = (Math.random() * 10 - 5) // random value in [-5.00, 5.00]
-                    let percent = Math.min(Math.max(i * increment + jitter, last_percent + 0.01), 99.99)
-                    last_percent = percent
-
-                    let n = Math.min(Math.floor(percent / 10), 10)
-                    let progress = '```[' + '='.repeat(n) + ' '.repeat(10 - n) + ']```'
-                    if (progress_msg == null) {
-                        return
-                    }
-                    await progress_msg.edit({
-                        embed: {
-                            title: `Encoding... ${progress} ${percent.toFixed(2)}%`,
-                            footer: {
-                                text: `Requested by ${author.username}`,
-                                icon_url: author.avatarURL
-                            },
-                            fields: fields,
-                            color: 0xFF0000,
-                        }
-                    }).catch(
-                        () => {}
-                    )
-                }
+                await save.downloadAllFromUrl(
+                    uploaded.map((ghost) => ghost.url),
+                    uploaded.map((ghost) => ghost.path)
+                )
             }
 
-            update_msg() // call asynchronously
+            await startProgress(recordings.length, 'Encoding', m64)
         },
         async (tle, cant_run, start_time, m64, skipped) => {
             // callback
@@ -1116,13 +1324,27 @@ function EncodeTAS(
                 const effective_fps = encode_frame_count / elapsed_seconds
                 const video = fs.readFileSync('./encode-compressed.mp4')
 
-                if (ghost_urls.length) {
+                if (ghosts.length) {
+                    const urls = [m64_url, ...ghosts.map((ghost) => ghost.url)]
+                    const colours = [rgbcolor('#FF0000'), ...ghosts.map((ghost) => ghost.colour)]
+                    let ghost_info = getGhostInfoText(urls, colours)
+                    if (ghost_info.length > 1024) { // discord's embed field limit
+                        ghost_info = getGhostInfoText(
+                            urls.map((url) => getUrlFilename(url).replaceAll('_', '\\_')),
+                            colours
+                        )
+                    }
                     fields.push({
                         name: "Ghosts",
-                        value: getGhostInfoText(
-                            [m64_url, ...ghost_urls],
-                            [rgbcolor('#FF0000'), ...ghost_colours]
-                        ),
+                        value: ghost_info,
+                        inline: false
+                    })
+                }
+
+                if (warnings.length) {
+                    fields.push({
+                        name: "⚠️ Warning",
+                        value: warnings.join('\n').substring(0, 1024), // discord's embed field limit
                         inline: false
                     })
                 }
@@ -1158,17 +1380,14 @@ function EncodeTAS(
                 console.log(err)
             } finally {
                 fs.unlinkSync('./encode-compressed.mp4')
-                for (const ghostpath of ghost_paths) {
-                    if (fs.existsSync(ghostpath)) {
-                        // should exist but just to be safe...
-                        fs.unlinkSync(ghostpath)
-                    }
-                }
             }
         },
         channel.id,
         author.id,
-        2 * 60 * 30 + 30 * 30 // 2.5 min
+        2 * 60 * 30 + 30 * 30, // 2.5 min
+        false,
+        group,
+        cleanup
     )
 }
 
@@ -1597,7 +1816,7 @@ module.exports = {
         aliases: [],
         short_descrip: 'Encode an m64',
         full_descrip:
-            'Usage: `$encode [cancel/forceskip/queue/nolua/maxvbitrate=<bitrate>/crf=<crf>/abitrate=<bitrate>/constrainsize/transparent/colors=<colors>] <m64> [st/savestate] [ghosts]`\nDownloads the files, makes an encode, and uploads the recording.\n\nIf your encode is queued and you want to cancel it, use `$encode cancel`.\n\nIf the bot is not processing the queue, contact an admin to use `$encode forceskip` to skip the encode at the front of the queue (you cannot cancel your own encode if it is currently processing, you will need to use forceskip instead).\n\nPassing\n`nolua/no-lua/disable-lua` will not run the input visualzing/ram watch lua script,\n`maxvbitrate/max-v-bitrate/maxvrate/max-v-bitrate/mb:v/m-b:v` will set the maximum video bitrate,\n`crf` will set the target constant rate factor (lower is better, defaults to not passing the parameter in ffmpeg),\n`abitrate/a-bitrate/arate/a-rate/b:a` sets the audio bitrate, and\n`constrainsize/clamp` will automatically adjust maximum bitrate such that the video will not exceed the filesize limit, overriding your bitrate settings but still targeting CRF.\n\nUse \`$getghost\` to create a .ghost file, and upload it with this command to encode both TAS files at once. Include \`transparent\` or \`invis\` to make the ghosts semi-transparent. Use \`c=list,of,colours\` to define the colours for the ghosts. Colours can be RGB codes or standard colour names. By default it will sync to the first time the animation changes, to choose a specific animation to sync on, use \`sync=#\` or \`sync=none\`.',
+            'Usage: `$encode [cancel/forceskip/queue/nolua/maxvbitrate=<bitrate>/crf=<crf>/abitrate=<bitrate>/constrainsize/transparent/colors=<colors>] <m64> [st/savestate] [ghosts]`\nDownloads the files, makes an encode, and uploads the recording.\n\nIf your encode is queued and you want to cancel it, use `$encode cancel`.\n\nIf the bot is not processing the queue, contact an admin to use `$encode forceskip` to skip the encode at the front of the queue (you cannot cancel your own encode if it is currently processing, you will need to use forceskip instead).\n\nPassing\n`nolua/no-lua/disable-lua` will not run the input visualzing/ram watch lua script,\n`maxvbitrate/max-v-bitrate/maxvrate/max-v-bitrate/mb:v/m-b:v` will set the maximum video bitrate,\n`crf` will set the target constant rate factor (lower is better, defaults to not passing the parameter in ffmpeg),\n`abitrate/a-bitrate/arate/a-rate/b:a` sets the audio bitrate, and\n`constrainsize/clamp` will automatically adjust maximum bitrate such that the video will not exceed the filesize limit, overriding your bitrate settings but still targeting CRF.\n\nUse \`$getghost\` to create a .ghost file, and upload it with this command to encode both TAS files at once. You can also upload multiple m64s: the movie that matches the savestate\'s name (or the first m64) is encoded and the others are played back as ghosts (up to 4). If there is one savestate it is used for every m64. Include \`transparent\` or \`invis\` to make the ghosts semi-transparent. Use \`c=list,of,colours\` to define the colours for the ghosts. Colours can be RGB codes or standard colour names. By default it will sync to the first time the animation changes, to choose a specific animation to sync on, use \`sync=#\` or \`sync=none\`.',
         hidden: true,
         function: async (bot, msg, args) => {
             //return `This command is currently disabled`
@@ -1614,7 +1833,7 @@ module.exports = {
                                 MupenQueue[i].process === null &&
                                 !MupenQueue[i].skip
                             ) {
-                                MupenQueue[i].skip = true // mark to be skipped instead of removing it to try and avoid async problems
+                                skipRequest(MupenQueue[i]) // mark to be skipped instead of removing it to try and avoid async problems
                                 const url = MupenQueue[i].m64_url.split('/')
                                 return `${url[url.length - 1]} will be skipped` // gives filename
                             }
@@ -1631,7 +1850,7 @@ module.exports = {
                         ) {
                             const encode = MupenQueue[0]
                             const mupen = encode.process
-                            encode.skip = true
+                            skipRequest(encode)
                             if (mupen && mupen.exitCode === null) {
                                 // kill the whole tree since exec runs Mupen inside of a shell
                                 // the queue advances once the process closes
@@ -1652,7 +1871,7 @@ module.exports = {
                         let dm
 
                         for (let i = 0; i < MupenQueue.length; ++i) {
-                            result += `${index}. `
+                            result += `${i + 1}. `
 
                             if (MupenQueue[i].user_id === null) {
                                 result += '[no user] '
@@ -1665,7 +1884,7 @@ module.exports = {
 
                             if (MupenQueue[i].channel_id === null) {
                                 result += '(no channel)'
-                            } else if (MupenQueue[i].channel_id === dm.id) {
+                            } else if (MupenQueue[i].channel_id === dm?.id) {
                                 result += '(DM)'
                             } else {
                                 result += `(<#${MupenQueue[i].channel_id}>)`
@@ -1686,8 +1905,14 @@ module.exports = {
 
             if (m64_url.length == 0 /* || !st_url*/)
                 return 'Missing/Invalid Arguments: `$encode [cancel/forceskip/queue/nolua/maxvbitrate=<bitrate>/crf=<crf>/abitrate=<bitrate>/constrainsize] <m64> [st/savestate]`'
-            m64_url = m64_url[0]
-            st_url = st_url.length ? st_url[0] : ''
+
+            // the first match is encoded, any others are played back as ghosts
+            const { movies, ignored } = matchMovies(m64_url, st_url)
+            const warnings = ignoredWarning(ignored, 'no matching savestate was found')
+            if (movies.length === 0) return `⚠️ ${warnings[0]}`
+            m64_url = movies[0].m64_url
+            st_url = movies[0].st_url
+            const ghost_movies = movies.slice(1)
 
             let ghosts_transparent = false
             let ghost_sync_animation = ''
@@ -1781,10 +2006,18 @@ module.exports = {
             let pos = EncodeTAS(
                 bot, m64_url, msg.channel, msg.author, st_url,
                 ghost_urls, ghost_colours, ghosts_transparent, ghost_sync_animation,
-                use_lua, ffmpeg_args
+                use_lua, ffmpeg_args, ghost_movies, warnings
             )
 
-            if (pos === 1) {
+            const num_recordings = Math.min(
+                ghost_movies.length,
+                Math.max(MAX_GHOSTS - ghost_urls.length, 0)
+            )
+            if (num_recordings > 0 && pos - num_recordings > 1) {
+                return `Queue position ${pos - num_recordings}. Generating ${num_recordings} ghost${num_recordings === 1 ? '' : 's'} before encoding.`
+            }
+
+            if (pos - num_recordings === 1) {
                 return //'Queue position 1: your encode is processing...'
             } else if (EncodingQueue.length === 2) {
                 return 'Queue position 2. Your encode will be processed next.'

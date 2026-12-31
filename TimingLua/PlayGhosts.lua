@@ -51,9 +51,11 @@ for line in io.lines(PATH.."ghostlist.txt") do
         end
     else
         local ID = Ghost.loadGhost(line)
-        Ghost.setTransparency(ID, TRANSPARENT)
-        if GHOSTCOLORS[ID] ~= nil then
-            Ghost.setColor(ID, GHOSTCOLORS[ID])
+        if ID ~= nil then
+            Ghost.setTransparency(ID, TRANSPARENT)
+            if GHOSTCOLORS[ID] ~= nil then
+                Ghost.setColor(ID, GHOSTCOLORS[ID])
+            end
         end
     end
 end
